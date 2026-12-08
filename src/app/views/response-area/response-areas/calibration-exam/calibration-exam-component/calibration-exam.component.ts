@@ -15,6 +15,7 @@ import { CalibrationScreenComponent } from '../calibration-screen/calibration-sc
 import { calibrationExamSchema } from '../../../../../../schema/response-areas/calibration-exam.schema';
 import { IDevice } from '../../../../../interfaces/devices/device.interface';
 import { DeviceType } from '../../../../../utilities/constants';
+import { StateModel } from '../../../../../models/state/state.service';
 
 @Component({
   selector: 'app-calibration-exam',
@@ -28,6 +29,7 @@ export class CalibrationExamComponent implements OnInit, OnDestroy {
   private readonly pageModel = inject(PageModel);
   private readonly resultsModel = inject(ResultsModel);
   private readonly buttonTextService = inject(ButtonTextService);
+  private readonly stateModel = inject(StateModel);
 
   @ViewChild(CalibrationResultsViewerComponent) resultsViewer!: CalibrationResultsViewerComponent;
   @ViewChild(MaxOutputScreenComponent) maxOutputScreen!: MaxOutputScreenComponent;
@@ -57,17 +59,26 @@ export class CalibrationExamComponent implements OnInit, OnDestroy {
   userInput: number | null = null;
   poppedHistory: CalibrationNavigationEntry[] = [];
   batchFrequencies: boolean = calibrationExamSchema.properties.batchFrequencies.default;
+  /** The calibration results this component added to the exam, replaced in place on each later save. */
+  private savedResults: CurrentResults | undefined;
 
   constructor() {
     this.results = this.resultsModel.getResults();
+    // Back steps through earlier calibration screens; from the first screen it returns to the previous page.
+    this.stateModel.updateState({ canGoBack: () => this.navigationHistory.length > 0 || this.examService.canGoBackDefault() });
     this.examService.submit = async () => {
       if (!(await this.devicesService.isDeviceMessagePending(this.deviceId))) {
         this.nextStep();
       }
     };
     this.examService.back = async () => {
-      if (!(await this.devicesService.isDeviceMessagePending(this.deviceId))) {
-        this.previousStep();
+      if (await this.devicesService.isDeviceMessagePending(this.deviceId)) {
+        return;
+      }
+      if (this.navigationHistory.length > 0) {
+        await this.previousStep();
+      } else {
+        await this.examService.backDefault();
       }
     };
     this.examService.reset = async () => {
@@ -176,23 +187,30 @@ export class CalibrationExamComponent implements OnInit, OnDestroy {
   }
 
   async nextStep(): Promise<void> {
-    this.navigationHistory.push({
+    const entry: CalibrationNavigationEntry = {
       step: this.currentStep,
       frequencyIndex: this.currentFrequencyIndex,
       earCup: this.earCup,
-    });
+    };
 
+    let advanced: boolean;
     switch (this.currentStep) {
       case 'calibration':
-        await this.handleCalibrationStep();
+        advanced = await this.handleCalibrationStep();
         break;
       case 'max-output':
-        await this.handleMaxOutputStep();
+        advanced = await this.handleMaxOutputStep();
         break;
       default:
         this.logger.error(`Unknown step: ${this.currentStep}`);
         return;
     }
+    // Only record steps the user actually left: a failed validation keeps them on the same screen,
+    // and recording it would make Back return to that same screen.
+    if (!advanced) {
+      return;
+    }
+    this.navigationHistory.push(entry);
 
     this.updateFrequencyAndTargetLevel();
     this.updateUserInputBasedOnStep();
@@ -210,10 +228,14 @@ export class CalibrationExamComponent implements OnInit, OnDestroy {
     }
   }
 
-  private async handleCalibrationStep(): Promise<void> {
+  /**
+   * Submit the current calibration factor and move to the next step.
+   * @returns Whether the input was valid and the exam advanced.
+   */
+  private async handleCalibrationStep(): Promise<boolean> {
     const isValid = this.calibrationScreen?.validateAndProceed();
     if (!isValid) {
-      return;
+      return false;
     }
     await this.sendExamSubmission('CalibrationFactor');
 
@@ -228,13 +250,17 @@ export class CalibrationExamComponent implements OnInit, OnDestroy {
     } else {
       this.currentStep = 'max-output';
     }
+    return true;
   }
 
-  private async handleMaxOutputStep(): Promise<void> {
+  /**
+   * Submit the current maximum output level and move to the next step.
+   * @returns Whether the input was valid and the exam advanced.
+   */
+  private async handleMaxOutputStep(): Promise<boolean> {
     const isValid = this.maxOutputScreen?.validateAndProceed();
     if (!isValid) {
-      this.navigationHistory.pop();
-      return;
+      return false;
     }
     await this.sendExamSubmission('MaximumOutputLevel');
 
@@ -245,6 +271,7 @@ export class CalibrationExamComponent implements OnInit, OnDestroy {
     } else {
       await this.handleNextEarOrFinish();
     }
+    return true;
   }
 
   async handleEntryClicked(entry: { frequency: string; ear: string; step: string }): Promise<void> {
@@ -258,8 +285,7 @@ export class CalibrationExamComponent implements OnInit, OnDestroy {
     this.currentFrequency = +entry.frequency;
     this.earCup = entry.ear;
     this.currentFrequencyIndex = frequencyIndex;
-    await this.devicesService.abortExams(this.deviceId!);
-    await this.devicesService.queueExam(this.deviceId!, 'HNCalibration', { OutputChannel: this.earCup == 'Left' ? 'HPL0' : 'HPR0' });
+    await this.requeueExamForCurrentEar();
     this.updateUserInputBasedOnStep();
     this.updateButtonLabel();
     while (this.navigationHistory.length > 0) {
@@ -282,50 +308,48 @@ export class CalibrationExamComponent implements OnInit, OnDestroy {
     if (this.navigationHistory.length === 0) return;
 
     const previousState = this.navigationHistory.pop()!;
-    if (this.currentStep === 'finished') {
-      await this.handleFinishedStep();
+    // While editing an entry picked from the results viewer, keep what Back removes so that
+    // "Skip to Results" can put it back.
+    if (this.showSkipButton) {
+      this.poppedHistory.push(previousState);
     }
 
-    this.restorePreviousState(previousState);
+    // Compare against the current step and ear before restoring the previous ones.
+    const wasFinished = this.currentStep === 'finished';
+    const earChanged = previousState.earCup !== this.earCup;
 
-    if (this.isStepOrEarCupChanged(previousState)) {
-      await this.handleStepOrEarCupChange();
+    // Stop any tone before changing frequency or output channel.
+    if (this.isPlaying) {
+      this.isPlaying = false;
+      await this.stopTone();
+    }
+
+    this.currentStep = previousState.step;
+    this.currentFrequencyIndex = previousState.frequencyIndex;
+    this.earCup = previousState.earCup;
+
+    if (wasFinished) {
+      // Leaving the results screen: Submit goes back to advancing calibration steps.
+      this.examService.submit = async () => {
+        if (!(await this.devicesService.isDeviceMessagePending(this.deviceId))) {
+          this.nextStep();
+        }
+      };
+    }
+    // The device exam is tied to one output channel, so it must be re-queued for the restored ear.
+    if (wasFinished || earChanged) {
+      await this.requeueExamForCurrentEar();
     }
 
     this.updateFrequencyAndTargetLevel();
     this.updateUserInputBasedOnStep();
     this.updateButtonLabel();
-
-    if (this.isPlaying) {
-      this.togglePlay();
-    }
   }
 
-  private async handleFinishedStep(): Promise<void> {
-    this.examService.submit = async () => {
-      if (!(await this.devicesService.isDeviceMessagePending(this.deviceId))) {
-        this.nextStep();
-      }
-    };
-
-    await this.devicesService.abortExams(this.deviceId!);
-
-    await this.devicesService.queueExam(this.deviceId!, 'HNCalibration', {
-      OutputChannel: this.earCup === 'Left' ? 'HPL0' : 'HPR0',
-    });
-  }
-
-  private restorePreviousState(previousState: CalibrationNavigationEntry): void {
-    this.currentStep = previousState.step;
-    this.currentFrequencyIndex = previousState.frequencyIndex;
-    this.earCup = previousState.earCup;
-  }
-
-  private isStepOrEarCupChanged(previousState: CalibrationNavigationEntry): boolean {
-    return previousState.earCup !== this.earCup || this.currentStep === 'finished';
-  }
-
-  private async handleStepOrEarCupChange(): Promise<void> {
+  /**
+   * Abort the running HNCalibration exam and queue a new one on the current ear's output channel.
+   */
+  private async requeueExamForCurrentEar(): Promise<void> {
     await this.devicesService.abortExams(this.deviceId!);
     await this.devicesService.queueExam(this.deviceId!, 'HNCalibration', {
       OutputChannel: this.earCup === 'Left' ? 'HPL0' : 'HPR0',
@@ -387,12 +411,14 @@ export class CalibrationExamComponent implements OnInit, OnDestroy {
       this.isPlaying = false;
       await this.stopTone();
       await this.writeCalibrationResults();
-      await this.devicesService.abortExams(this.deviceId!);
-      await this.devicesService.queueExam(this.deviceId!, 'HNCalibration', { OutputChannel: this.earCup == 'Left' ? 'HPL0' : 'HPR0' });
+      await this.requeueExamForCurrentEar();
     } else {
       this.isPlaying = false;
       await this.stopTone();
       this.currentStep = 'finished';
+      // Reaching the end by stepping forward also ends any edit started from the results viewer.
+      this.showSkipButton = false;
+      this.poppedHistory = [];
       this.examService.submit = this.examService.submitDefault.bind(this.examService);
       this.saveResults();
       await this.writeCalibrationResults();
@@ -479,14 +505,19 @@ export class CalibrationExamComponent implements OnInit, OnDestroy {
       leftEar: this.leftEarData,
       rightEar: this.rightEarData,
     };
-    const newResponse: CurrentResults = {
+    // Going back from the results screen and finishing again must update the saved entry, not add another.
+    if (this.savedResults) {
+      this.savedResults.response = JSON.stringify(calibrationResults);
+      return;
+    }
+    this.savedResults = {
       pageId: 'calibration-results',
       response: JSON.stringify(calibrationResults),
       responseArea: 'calibrationExam',
       page: {},
     };
 
-    this.results.currentExam.responses.push(newResponse);
+    this.results.currentExam.responses.push(this.savedResults);
   }
 
   private async writeCalibrationResults(): Promise<void> {

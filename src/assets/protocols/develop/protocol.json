@@ -922,6 +922,7 @@
         {
           "id": "MEMR",
           "title": "MEMR Exam (Within Block)",
+          "enableBackButton": true,
           "responseArea": {
             "type": "memrResponseArea",
             "autoSubmit": false,
@@ -951,6 +952,7 @@
         {
           "id": "MEMR",
           "title": "MEMR Exam (Between Blocks)",
+          "enableBackButton": true,
           "responseArea": {
             "type": "memrResponseArea",
             "autoSubmit": false,

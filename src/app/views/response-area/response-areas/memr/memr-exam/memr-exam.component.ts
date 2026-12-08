@@ -82,6 +82,8 @@ export class MemrExamComponent implements OnInit, OnDestroy {
   blocksComplete: number = 0;
   shouldAbort: boolean = false;
   isRequestingResults: boolean = false;
+  /** Set as soon as Submit starts the exam, before the device has been told to begin. */
+  private hasStarted = false;
   private abortPromise: Promise<void> | undefined;
   datestring: string | undefined;
 
@@ -119,7 +121,21 @@ export class MemrExamComponent implements OnInit, OnDestroy {
         this.examService.navigateToTargetDefault(subProtocolId);
       }
     };
-    this.stateModel.updateState({ isSubmittable: true });
+    // Back only before the exam starts (e.g. the wrong subject type was chosen). Once it is running or
+    // finished, the Abort and Submit buttons decide what happens to the data.
+    this.examService.back = async () => {
+      if (this.canGoBack() && !(await this.devicesService.isDeviceMessagePending(this.deviceId))) {
+        await this.examService.backDefault();
+      }
+    };
+    this.stateModel.updateState({ isSubmittable: true, canGoBack: () => this.canGoBack() });
+  }
+
+  /**
+   * Back is allowed only before the exam has started and when there is an earlier page.
+   */
+  canGoBack(): boolean {
+    return !this.hasStarted && this.examService.canGoBackDefault();
   }
 
   ngOnInit(): void {
@@ -145,6 +161,7 @@ export class MemrExamComponent implements OnInit, OnDestroy {
     this.examService.reset = this.examService.resetDefault.bind(this.examService);
     this.examService.submitPartial = this.examService.submitPartialDefault.bind(this.examService);
     this.examService.navigateToTarget = this.examService.navigateToTargetDefault.bind(this.examService);
+    this.examService.back = this.examService.backDefault.bind(this.examService);
     this.pageSubscription?.unsubscribe();
     this.resultsSubscription?.unsubscribe();
     this.stateSubscription?.unsubscribe();
@@ -177,6 +194,7 @@ export class MemrExamComponent implements OnInit, OnDestroy {
     (async () => {
       switch (this.currentStep) {
         case 'Ready':
+          this.hasStarted = true;
           await this.beginExam();
           this.instructions = 'Exam in progress. Please wait.';
           this.currentStep = 'Exam';
@@ -265,7 +283,8 @@ export class MemrExamComponent implements OnInit, OnDestroy {
       this.shouldAbort = true;
       this.currentStep = 'Complete';
       await this.waitForRequestResultsDone();
-      if (this.deviceId) {
+      // Leaving from the Ready step (Back or Skip) queued nothing on the device, so there is nothing to abort.
+      if (this.deviceId && this.hasStarted) {
         await this.devicesService.abortExams(this.deviceId);
       }
     })();

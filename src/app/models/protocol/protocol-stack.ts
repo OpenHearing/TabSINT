@@ -119,4 +119,21 @@ export class ProtocolStack {
     this.items = [];
     this.latestProtocol.next(undefined);
   }
+
+  /**
+   * Take a copy of every item in the stack, so it can be put back later with restore().
+   * @returns A deep copy of the stack's items, bottom first.
+   */
+  snapshot(): ProtocolStackItem[] {
+    return structuredClone(this.items);
+  }
+
+  /**
+   * Replace the stack's items with a copy of a snapshot taken by snapshot().
+   * @param items The snapshot to restore.
+   */
+  restore(items: ProtocolStackItem[]): void {
+    this.items = structuredClone(items);
+    this.latestProtocol.next(this.peek());
+  }
 }
