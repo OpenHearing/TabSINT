@@ -46,6 +46,8 @@ export class FPLCalibrationExamComponent implements OnInit, OnDestroy {
   shouldAbort: boolean = false;
   isRequestingResults: boolean = false;
   abortText: string = '';
+  /** True from when a calibration sweep is started until it finishes, fails or is aborted. */
+  isSweepRunning: boolean = false;
   state: StateInterface;
   inProgressResults: WAIResultsInterface = {
     State: 'READY',
@@ -90,9 +92,15 @@ export class FPLCalibrationExamComponent implements OnInit, OnDestroy {
         this.nextStep();
       }
     };
+    // Back steps back through output channels, then to the landing screen, then to the previous page.
     this.examService.back = async () => {
-      if (!(await this.devicesService.isDeviceMessagePending(this.deviceId))) {
-        this.previousStep();
+      if (!this.canGoBack() || (await this.devicesService.isDeviceMessagePending(this.deviceId))) {
+        return;
+      }
+      if (this.currentStep === 'calibration') {
+        await this.previousStep();
+      } else {
+        await this.examService.backDefault();
       }
     };
     this.examService.reset = async () => {
@@ -111,11 +119,21 @@ export class FPLCalibrationExamComponent implements OnInit, OnDestroy {
       }
     };
     this.state = this.stateModel.getState();
-    this.stateModel.updateState({ isSubmittable: true });
+    this.stateModel.updateState({ isSubmittable: true, canGoBack: () => this.canGoBack() });
     this.inProgressResultsSubscription = this.inProgressResultsSubject.subscribe((updatedResults: WAIResultsInterface) => {
       this.inProgressResults = updatedResults;
       this.inProgressResults.PctComplete = Math.round(this.inProgressResults.PctComplete);
     });
+  }
+
+  /**
+   * Back is allowed unless a sweep is running (Abort it first). From the landing screen it needs an earlier page.
+   */
+  canGoBack(): boolean {
+    if (this.isSweepRunning) {
+      return false;
+    }
+    return this.currentStep === 'calibration' || this.examService.canGoBackDefault();
   }
 
   ngOnInit(): void {
@@ -192,9 +210,12 @@ export class FPLCalibrationExamComponent implements OnInit, OnDestroy {
         examProperties.Filename = this.recordFileFolder + '/' + getCurrentDatetime() + '.WAV';
       }
       this.stateModel.updateState({ isSubmittable: false });
+      this.isSweepRunning = true;
       const resp = await this.devicesService.queueExam(this.deviceId, 'WAI', examProperties);
-      if (resp!.msg[1] != 'ERROR') {
+      if (resp && resp.msg[1] != 'ERROR') {
         await this.waitForWAIExamCompletion();
+      } else {
+        this.isSweepRunning = false;
       }
     } else {
       await this.devicesService.deviceNotFound();
@@ -215,6 +236,7 @@ export class FPLCalibrationExamComponent implements OnInit, OnDestroy {
       if (this.doesRespContainResults(resp)) {
         this.inProgressResultsSubject.next(resp?.msg[1] as WAIResultsInterface);
         if (this.inProgressResults.State === 'DONE') {
+          this.isSweepRunning = false;
           this.stateModel.updateState({ isSubmittable: true });
           this.changeDetectorRef.detectChanges();
           return;
@@ -257,6 +279,7 @@ export class FPLCalibrationExamComponent implements OnInit, OnDestroy {
   }
 
   private updateStateOnAbort() {
+    this.isSweepRunning = false;
     this.stateModel.updateState({ isSubmittable: true });
     this.inProgressResults.State = 'ABORTED';
   }
@@ -286,8 +309,15 @@ export class FPLCalibrationExamComponent implements OnInit, OnDestroy {
     this.updateButtonLabel();
   }
 
+  /**
+   * Go back one screen within the page: to the previous output channel, or from the first one to the landing screen.
+   */
   async previousStep(): Promise<void> {
-    if (this.navigationHistory.length === 0) return;
+    if (this.currentStep !== 'calibration') return;
+    if (this.navigationHistory.length === 0) {
+      this.returnToLanding();
+      return;
+    }
     this.navigationHistory.pop();
     this.outputChannelIndex -= 1;
     this.outputChannel = this.outputChannels[this.outputChannelIndex];
@@ -304,17 +334,32 @@ export class FPLCalibrationExamComponent implements OnInit, OnDestroy {
             }
           }
         : () => this.examService.submitDefault();
-    this.examService.back = async () => {
-      if (!(await this.devicesService.isDeviceMessagePending(this.deviceId))) {
-        this.previousStep();
-      }
-    };
     this.shouldAbort = false;
     this.stateModel.updateState({ isSubmittable: false });
     this.inProgressResults = {
       State: 'READY',
       PctComplete: 0,
     };
+  }
+
+  /**
+   * Show the landing screen again, where Submit (labelled Begin) starts calibration on the first output channel.
+   */
+  private returnToLanding() {
+    this.currentStep = 'landing';
+    this.outputChannelIndex = 0;
+    this.outputChannel = this.outputChannels[0];
+    this.examService.submit = async () => {
+      if (!(await this.devicesService.isDeviceMessagePending(this.deviceId))) {
+        this.nextStep();
+      }
+    };
+    this.stateModel.updateState({ isSubmittable: true });
+    this.inProgressResults = {
+      State: 'READY',
+      PctComplete: 0,
+    };
+    this.updateButtonLabel();
   }
 
   private updateTextAfterAbortButtonPressed() {
