@@ -22,6 +22,8 @@ export interface CurrentResults {
   numberCorrect?: number;
   numberIncorrect?: number;
   isSkipped?: boolean;
+  /** True when the user left this page with the Back button instead of submitting it. */
+  wentBack?: boolean;
   responseArea?: string;
   responseStartTime?: string;
   responseElapTimeMS?: number;

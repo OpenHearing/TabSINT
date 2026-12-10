@@ -50,6 +50,12 @@ import { AudioService } from '../services/audio.service';
 import { Tasks } from '../services/tasks.service';
 import { resolveVideoPath, resolveWavfilePath, WavfileResolutionContext } from '../utilities/process-protocol.function';
 
+/** What ExamService needs to show an earlier page again when the user presses Back. */
+interface PageHistoryEntry {
+  page: PageDefinition;
+  stack: ProtocolStackItem[];
+}
+
 @Injectable({
   providedIn: 'root',
 })
@@ -87,6 +93,12 @@ export class ExamService {
   private autoSubmitTimer: ReturnType<typeof setTimeout> | undefined = undefined;
   private svantekWarned = false;
   private dosimeterWarned = false;
+  /**
+   * One entry per page shown in the current exam, oldest first; the last entry is the page on screen.
+   * Each entry holds what is needed to show that page again exactly as it was: the protocol stack
+   * (page queues with follow-ons inserted so far, and page indexes).
+   */
+  private pageHistory: PageHistoryEntry[] = [];
 
   constructor() {
     this.results = this.resultsModel.getResults();
@@ -226,12 +238,47 @@ export class ExamService {
     this.skipDefault();
   }
 
+  /**
+   * Default Back: return to the page shown before the current one.
+   */
   async backDefault(): Promise<void> {
-    // noop
+    await this.goToPreviousPage();
   }
 
+  /**
+   * Back function for exam pages. Can be overwritten by exams, e.g. to step back within a page first.
+   */
   async back(): Promise<void> {
-    // used/overwritten by calibration-exam
+    await this.backDefault();
+  }
+
+  /**
+   * Whether there is an earlier page in this exam that Back can return to.
+   */
+  canGoBackDefault(): boolean {
+    return this.pageHistory.length > 1;
+  }
+
+  /**
+   * Return to the page shown before the current one.
+   * @summary The page being left is still recorded in the results, marked with wentBack, so the results
+   * keep a full record of every page visited. The protocol stack is put back as it was when the previous
+   * page was shown, so its follow-ons are evaluated again from scratch. Flags are not changed.
+   */
+  async goToPreviousPage(): Promise<void> {
+    if (!this.canGoBackDefault()) {
+      return;
+    }
+    this.resultsModel.updateCurrentPage({ wentBack: true });
+    this.resultsService.pushResults(this.results.currentPage);
+
+    this.pageHistory.pop(); // The page being left.
+    const previous = this.pageHistory.pop()!; // Added back by initializeCurrentPage below.
+
+    this.resetFunctionsToDefaults();
+    this.cancelBackgroundProcesses();
+    this.protocol.activeProtocolStack.restore(previous.stack);
+    await this.initializeCurrentPage(previous.page);
   }
 
   /**
@@ -294,6 +341,8 @@ export class ExamService {
     if (currentPageIndex === undefined) {
       this.logger.debug('Failed to reset active page, no active page available.');
     } else {
+      // The page is about to be shown again and will add a fresh history entry for itself.
+      this.pageHistory.pop();
       this.protocol.activeProtocolStack.updateCurrentProtocol({ pageIndex: Math.max(currentPageIndex - 1, -1) });
       await this.advancePage();
     }
@@ -451,6 +500,7 @@ export class ExamService {
     this.gradeResponses = this.gradeResponsesDefault;
     this.skip = this.skipDefault;
     this.back = this.backDefault;
+    this.stateModel.updateState({ canGoBack: () => this.canGoBackDefault() });
   }
 
   /**
@@ -562,6 +612,7 @@ export class ExamService {
   private resetProtocolStack() {
     this.cancelBackgroundProcesses();
     this.protocol.activeProtocolStack.clear();
+    this.pageHistory = [];
   }
 
   /**
@@ -684,6 +735,10 @@ export class ExamService {
    */
   private async initializeCurrentPage(pageDef: PageDefinition): Promise<void> {
     this.cancelAutoSubmitDelay();
+    this.pageHistory.push({
+      page: structuredClone(pageDef),
+      stack: this.protocol.activeProtocolStack.snapshot(),
+    });
     // Clone so a preprocess function's overrides (via window.tabsint.page) apply only to this
     // render and never mutate the canonical page stored in the protocol's page queue.
     const page = { ...pageDef, _uuid: crypto.randomUUID() };

@@ -31,7 +31,6 @@ export class CalibrationResultsViewerComponent implements OnInit {
     if (typeof latestResponse === 'string') {
       this.results = JSON.parse(latestResponse) as CalibrationResults;
     }
-    calibrationResult.pop();
   }
 
   getKeys(obj: Record<string, EarData>): string[] {
